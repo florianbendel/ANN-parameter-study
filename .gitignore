@@ -1,0 +1,28 @@
+# ---- Upload-Skript (nur lokal) -------------------------------------------
+upload_to_github.py
+
+# ---- Python ---------------------------------------------------------------
+__pycache__/
+*.pyc
+
+# ---- Ergebnisordner der Parameterstudie -----------------------------------
+# Ordnernamen beginnen mit Zeitstempel yyyy_mm_dd_HH_MM_SS_...
+20[0-9][0-9]_[0-9][0-9]_[0-9][0-9]_*/
+
+# ---- Datenbasen (separat in der Datenpublikation veroeffentlicht) ---------
+*database*.csv
+*.xlsx
+
+# ---- MATLAB ---------------------------------------------------------------
+*.asv
+*.m~
+*.mat
+*.mex*
+slprj/
+*.autosave
+
+# ---- Betriebssystem / Office ----------------------------------------------
+Thumbs.db
+desktop.ini
+.DS_Store
+~$*

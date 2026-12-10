@@ -1,0 +1,772 @@
+% =========================================================================
+% Script_ANN_parameterstudy.m
+% =========================================================================
+% Author: Florian Bendel; https://orcid.org/0009-0005-6439-439X
+% =========================================================================
+% PURPOSE
+%   Parameter study for the topology of a feed-forward artificial neural
+%   network (ANN, MATLAB "fitnet") that predicts the NOx concentration
+%   (in ppm) from 8 operating-point inputs.
+%
+%   The hidden-layer architecture is determined LAYER BY LAYER: the sizes
+%   of the layers found so far are fixed ("fixierteSchichten"), and a list
+%   of candidate neuron counts is tested for the NEXT layer
+%   ("letzteSchichtKandidaten"). Each candidate is evaluated with
+%     - k-fold cross-validation (every block is used once as test set),
+%     - several random seeds for the train/validation split ("data seeds"),
+%     - several random seeds for the weight initialisation ("init seeds").
+%   This gives kFolds x nDataSeeds x nInitSeeds trained networks per
+%   candidate (default 5 x 5 x 5 = 125).
+%
+% WORKFLOW
+%   1. Read the data base from Excel.
+%   2. Shuffle the data once with a fixed seed and split it into kFolds
+%      fixed blocks.
+%   3. For every (fold, data seed): split the remaining blocks ("pool")
+%      into training and validation data and compute the min-max
+%      normalisation settings from the TRAINING data only (no leakage).
+%   4. For every candidate architecture:
+%        a. train all fold x seed combinations (optionally in parallel),
+%        b. compute error metrics for all/training/validation/test points,
+%        c. per fold: mean and median over all seed combinations,
+%        d. aggregate over the folds (mean of the fold means = evaluation
+%           criterion) and pooled over all single runs,
+%        e. write Excel result files.
+%
+% REQUIREMENTS
+%   - Deep Learning Toolbox (fitnet, train, mapminmax)
+%   - Parallel Computing Toolbox (only if nutzeParallel = true)
+%
+% OUTPUT (in a new study folder next to this script, one per candidate)
+%   <timestamp>_<sheet>_<algorithm>_HLS-<sizes>\
+%     TF1 ... TFk\               one sub-folder per test fold, containing
+%       *.mat                    trained network + normalisation settings
+%       *_Ergebnisse.xlsx        predictions for all points + metrics
+%       *_Seedvergleich.xlsx     comparison of all seed combinations
+%     *_Gesamtauswertung.xlsx    aggregation over all folds and runs
+%
+% NOTE ON LANGUAGE
+%   Variable names, console messages, Excel sheet names and column headers
+%   are in German. The glossary below translates the most important terms.
+%
+% GLOSSARY (German -> English)
+%   Datenbasis            data base (input data set)
+%   Spalte / Blatt        column / worksheet
+%   Eingang / Ausgang     input / output
+%   Block / Bloecke       block(s) of the k-fold split
+%   Pool                  all blocks except the current test block
+%   Schicht               (hidden) layer
+%   fixierteSchichten     hidden layers already fixed in earlier studies
+%   Kandidat              candidate size for the next hidden layer
+%   Warteschlange         queue (list of candidates processed in turn)
+%   Netz / Netze          network(s)
+%   Seed / Daten / Init   random seed / data split / weight initialisation
+%   Kombination           one (fold, data seed, init seed) combination
+%   Lauf / Laeufe         run(s) = one trained network
+%   Epochen               epochs
+%   Lernzeit              training time
+%   Abbruchgrund          reason why training stopped
+%   Normierung            normalisation (scaling)
+%   Guetemasse            error metrics / goodness-of-fit measures
+%   Gesamt / Training /
+%   Validierung / Test    all points / training / validation / test set
+%   Mittelwert / Median   mean / median
+%   Std                   standard deviation
+%   gepoolt               pooled over all single runs
+%   Gesamtauswertung      overall evaluation (summary file)
+%   Seedvergleich         seed comparison
+%   Ordner / Datei        folder / file
+%   anz / Anzahl          number (count)
+%   HLS                   hidden layer sizes, e.g. "10-80" = two hidden
+%                         layers with 10 and 80 neurons
+% =========================================================================
+
+clear all;
+close all;
+
+% =========================================================================
+%  PARAMETERS (all user settings are in this section)
+% =========================================================================
+
+% ---- Data base --------------------------------------------------------
+% Excel file (expected in the current folder or on the MATLAB path) and
+% worksheet with one operating point per row. The worksheet name becomes
+% part of the output folder name and must therefore not contain any of
+% the characters " < > | (not allowed in Windows folder names).
+% NOTE: The published databases are CSV files. Either copy each CSV file into a worksheet of an
+% Excel file (worksheet name = database name, e.g. DB_1-87) or adapt the readtable call below to CSV.
+
+%datenFilename = "Test.xlsx"; %Excel-Import
+
+datenFilename ="0102_database-simulation_DB_1-1.csv"; %csv-Import
+
+datenSheet    = "DB_1-1";
+
+
+spalteID          = 1;      % column with the operating-point ID
+startSpalteInput  = 2;      % first input column
+endSpalteInput    = 9;      % last input column  (=> 8 inputs)
+spaltenOutput     = 10;     % output column (NOx in ppm)
+
+% ---- Output -------------------------------------------------------------
+% Results are written into the folder of this script.
+basisOrdner = fileparts(mfilename('fullpath'));
+
+% ---- 5-fold cross-validation structure ---------------------------------
+kFolds         = 5;         % number of blocks; each block is used once as test set
+rngSeedBloecke = 1;         % fixed seed: data are shuffled once -> blocks stay the same for all candidates
+
+% ---- Seed sweep (full cross product, for every fold) -------------------
+rngSeedDatenVec = 1:5;      % seeds for shuffling the pool (train/validation split)
+rngSeedInitVec  = 1:5;      % seeds for the initialisation of the network weights
+
+% ---- Train/validation split WITHIN the pool ----------------------------
+valShareOfPool = 0.20;      % fraction of the pool used for validation (early stopping)
+
+% ---- LAYER-BY-LAYER ARCHITECTURE QUEUE (this is what you vary) ----------
+% fixierteSchichten: sizes of the PREVIOUS hidden layers that have already
+%   been fixed (use [] when searching the very first hidden layer).
+% letzteSchichtKandidaten: candidate neuron counts for the NEXT (new)
+%   hidden layer. Each candidate is studied in turn.
+% Example: fixierteSchichten = [10] and letzteSchichtKandidaten = [80]
+%   tests the architecture with two hidden layers of 10 and 80 neurons.
+fixierteSchichten       = [7];
+letzteSchichtKandidaten = [15];
+
+TrainAlgo           = 'trainlm';   % training algorithm: Levenberg-Marquardt with early stopping on the validation set
+transferFcn_HL      = 'tansig';    % transfer (activation) function of the hidden layers
+transferFcn_OL      = 'tansig';    % transfer function of the output layer -- MUST match outputRange (see below)!
+epochenMax          = 3000;        % maximum number of training epochs
+validationLimit     = 25;          % net.trainParam.max_fail: early stopping after this many epochs without validation improvement
+performGoal         = 1e-5;        % net.trainParam.goal: training stops when the performance (MSE) reaches this value
+
+% ---- Levenberg-Marquardt mu parameters ---------------------------------
+mu     = 1e-3;     % initial damping factor
+mu_inc = 2;        % factor by which mu is increased after an unsuccessful step
+mu_dec = 0.1;      % factor by which mu is decreased after a successful step
+mu_max = 1e12;     % training stops when mu exceeds this value
+
+% ---- Normalisation (done outside the network) ---------------------------
+% IMPORTANT: outputRange MUST match the value range of transferFcn_OL.
+%   transferFcn_OL = 'logsig' -> outputRange = [ 0 1]
+%   transferFcn_OL = 'tansig' -> outputRange = [-1 1]
+%   transferFcn_OL = 'purelin'-> outputRange arbitrary (no saturation)
+% If they do NOT match, the network can output values below the lower
+% normalisation limit. The back-transformation then returns NEGATIVE
+% cNOx values, and the physical safeguard would be lost.
+inputRange  = [-1 1];       % suits the tansig input
+outputRange = [-1 1];       % suits the tansig output
+
+% ---- PARALLEL COMPUTING -------------------------------------------------
+nutzeParallel = true;       % true = parfor (parallel), false = serial
+% =========================================================================
+%  END OF PARAMETERS
+% =========================================================================
+
+% ==== Read the data base =================================================
+data = readtable(datenFilename, 'Sheet', datenSheet, 'VariableNamingRule', 'preserve'); %Excel-Import
+%data = readtable(datenFilename, 'VariableNamingRule', 'preserve'); %csv-Import
+
+N        = height(data);                  % number of data points (operating points)
+varNames = data.Properties.VariableNames;
+
+Xall  = data{:, startSpalteInput:endSpalteInput};   % inputs,  N x nIn
+yall  = data{:, spaltenOutput};                     % output (NOx in ppm), N x 1
+IDall = data{:, spalteID};                          % operating-point IDs
+nIn   = size(Xall, 2);                              % number of inputs
+
+% ==== Shuffle once -> fixed blocks for the cross-validation =============
+% The same blocks are used for all candidates, so that the candidates are
+% compared on identical test sets.
+rng(rngSeedBloecke, 'twister');
+permBloecke = randperm(N);
+edges    = round(linspace(0, N, kFolds+1));    % block boundaries (blocks of nearly equal size)
+blockIdx = cell(kFolds, 1);                    % row indices of each block
+for i = 1:kFolds
+    blockIdx{i} = permBloecke(edges(i)+1 : edges(i+1))';    % column vector
+end
+
+fprintf('Datenbasis "%s": %d Punkte, %d Eingaenge.\n', datenSheet, N, nIn);
+fprintf('Bloecke: %s (kFolds = %d)\n', mat2str(cellfun(@numel, blockIdx)'), kFolds);
+
+nD = numel(rngSeedDatenVec);                   % number of data seeds
+nI = numel(rngSeedInitVec);                    % number of init seeds
+nComboTotal = kFolds * nD * nI;                % networks to train per candidate
+nKandidaten = numel(letzteSchichtKandidaten);  % number of candidates in the queue
+
+% ==== Names for the result worksheets ====================================
+inputNames    = varNames(startSpalteInput:endSpalteInput);
+outputName    = varNames{spaltenOutput};
+idName        = varNames{spalteID};
+predictedName = ['KNN_' outputName];   % column name of the ANN prediction (KNN = German for ANN)
+
+% =========================================================================
+%  PREPARATION (independent of the architecture): train/validation split
+%  and normalisation SETTINGS for every (fold, data seed).
+%  The settings are computed from the TRAINING data only, so that no
+%  information from the validation or test data leaks into the model.
+% =========================================================================
+prep(kFolds, nD) = struct('trainRows', [], 'valRows', [], ...
+                          'inS', [], 'outS', [], 'nTr', [], 'nVa', []);
+
+% For every test fold f: the other blocks form the pool. For every data
+% seed the pool is shuffled and split into validation (first 20 %) and
+% training data (rest); the min-max settings are taken from the training
+% data. No network is trained here.
+for f = 1:kFolds
+    % Pool = all blocks except test block f
+    poolRows_f = vertcat(blockIdx{setdiff(1:kFolds, f)});
+
+    for iD = 1:nD
+        % Shuffle the pool with the current data seed
+        rng(rngSeedDatenVec(iD), 'twister');
+        poolShuf = poolRows_f(randperm(numel(poolRows_f)));
+
+        % first valShareOfPool of the shuffled pool -> validation, rest -> training
+        nVal        = round(numel(poolShuf) * valShareOfPool);
+        valRows_i   = poolShuf(1:nVal);
+        trainRows_i = poolShuf(nVal+1:end);
+
+        % Min-max normalisation settings from the training data only
+        [~, inS_i]  = mapminmax(Xall(trainRows_i, :)', inputRange(1),  inputRange(2));
+        [~, outS_i] = mapminmax(yall(trainRows_i)',    outputRange(1), outputRange(2));
+
+        prep(f, iD).trainRows = trainRows_i;
+        prep(f, iD).valRows   = valRows_i;
+        prep(f, iD).inS       = inS_i;     % input normalisation settings
+        prep(f, iD).outS      = outS_i;    % output normalisation settings
+        prep(f, iD).nTr       = numel(trainRows_i);
+        prep(f, iD).nVa       = numel(valRows_i);
+    end
+end
+
+% ==== Flat list of all combinations (fold x data seed x init seed) ======
+% A single flat loop (instead of three nested loops) lets parfor
+% distribute all combinations evenly over the workers.
+comboFold = zeros(nComboTotal, 1);
+comboDidx = zeros(nComboTotal, 1);
+comboIidx = zeros(nComboTotal, 1);
+k = 0;
+for f = 1:kFolds
+    for iD = 1:nD
+        for iI = 1:nI
+            k = k + 1;
+            comboFold(k) = f;
+            comboDidx(k) = iD;
+            comboIidx(k) = iI;
+        end
+    end
+end
+
+% ==== Parallel pool (stays open for all candidates) ======================
+parforArg = 0;              % 0 workers = parfor runs serially
+modusText = 'seriell';      % "serial", text for the console and the result files
+if nutzeParallel
+    pool = gcp('nocreate');                  % reuse an open pool ...
+    if isempty(pool), pool = parpool; end    % ... or start one with the default settings
+    parforArg = pool.NumWorkers;
+    modusText = sprintf('parallel (%d Worker)', pool.NumWorkers);
+end
+
+fprintf('\nWarteschlange: %d Kandidaten fuer die naechste Schicht (fixiert: %s) | Modus: %s\n', ...
+        nKandidaten, mat2str(fixierteSchichten), modusText);
+fprintf('Je Kandidat: %d Folds x %d Datenseeds x %d Initseeds = %d Netze.\n\n', ...
+        kFolds, nD, nI, nComboTotal);
+
+% =========================================================================
+%  LOOP OVER THE CANDIDATES
+% =========================================================================
+for kandidatIdx = 1:nKandidaten
+    % Architecture = fixed layers + current candidate for the next layer
+    hiddenLayerSizes = [fixierteSchichten, letzteSchichtKandidaten(kandidatIdx)];
+
+    % ---- Number of free parameters (weights + biases) of this architecture
+    anzParameter    = anzahlFreieParameter(nIn, hiddenLayerSizes);
+    punkteJeParam   = N / anzParameter;     % data points per free parameter
+
+    fprintf('=== Kandidat %d/%d: hiddenLayerSizes = %s | %d freie Parameter (%.1f Punkte/Parameter) ===\n', ...
+            kandidatIdx, nKandidaten, mat2str(hiddenLayerSizes), anzParameter, punkteJeParam);
+
+    % ==== Output folders: study folder + kFolds sub-folders (TF1..TFk) ==
+    % (TF = test fold)
+    sweepTimestamp = datestr(now, 'yyyy_mm_dd_HH_MM_SS');
+    hlsStr    = strjoin(string(hiddenLayerSizes), '-');    % e.g. "10-80"
+    sheetTag  = char(datenSheet);                          % sheet name, used in folder and file names
+    ordnerName = sprintf('%s_%s_%s_HLS-%s', sweepTimestamp, sheetTag, TrainAlgo, hlsStr);
+
+    studieOrdner = fullfile(basisOrdner, ordnerName);
+    foldOrdner = cell(kFolds, 1);
+    for f = 1:kFolds
+        foldOrdner{f} = fullfile(studieOrdner, sprintf('TF%d', f));
+        mkdir(foldOrdner{f});              % also creates the study folder
+    end
+    fprintf('Studienordner: %s\n', studieOrdner);
+
+    sweepRows = cell(nComboTotal, 1);   % metrics of each run, collected for the evaluation
+    tSweep = tic;
+
+    % =====================================================================
+    %  FLAT LOOP OVER ALL FOLD x SEED COMBINATIONS (parallel if enabled)
+    % =====================================================================
+    parfor (k = 1:nComboTotal, parforArg)
+
+        f  = comboFold(k);           % test fold of this run
+        iD = comboDidx(k);           % index of the data seed
+        iI = comboIidx(k);           % index of the init seed
+        rngSeedDaten = rngSeedDatenVec(iD);
+        rngSeedInit  = rngSeedInitVec(iI);
+        pp = prep(f, iD);            % split and normalisation settings of this (fold, data seed)
+
+        % ---- Build the normalised matrices from the raw data -------------
+        % (networks expect one sample per COLUMN, hence the transposes).
+        % Training and validation data are passed together; the index
+        % division below tells train() which is which.
+        Xtr  = mapminmax('apply', Xall(pp.trainRows, :)', pp.inS);
+        Ytr  = mapminmax('apply', yall(pp.trainRows)',    pp.outS);
+        Xva  = mapminmax('apply', Xall(pp.valRows, :)',   pp.inS);
+        Yva  = mapminmax('apply', yall(pp.valRows)',      pp.outS);
+        Xnet = [Xtr, Xva];
+        Ynet = [Ytr, Yva];
+
+        % ---- Build the network -------------------------------------------
+        rng(rngSeedInit, 'twister');             % reproducible weight initialisation
+        net = fitnet(hiddenLayerSizes, TrainAlgo);
+        net = configure(net, Xnet, Ynet);
+        % Remove the built-in pre/post-processing (incl. mapminmax), because
+        % the data have already been normalised above
+        net.inputs{1}.processFcns    = {};
+        net.outputs{end}.processFcns = {};
+        for iL = 1:numel(net.layers)-1
+            net.layers{iL}.transferFcn = transferFcn_HL;
+        end
+        net.layers{end}.transferFcn = transferFcn_OL;
+
+        % fixed division by index: first nTr columns = training,
+        % next nVa columns = validation, no test set (the test block
+        % is kept completely outside the training)
+        net.divideFcn  = 'divideind';
+        net.divideMode = 'sample';
+        net.divideParam.trainInd = 1:pp.nTr;
+        net.divideParam.valInd   = pp.nTr+1 : pp.nTr+pp.nVa;
+        net.divideParam.testInd  = [];
+        net.trainParam.max_fail        = validationLimit;
+        net.trainParam.epochs          = epochenMax;
+        net.trainParam.goal            = performGoal;
+        net.trainParam.showWindow      = false;
+        net.trainParam.showCommandLine = false;
+        net.trainParam.mu              = mu;
+        net.trainParam.mu_inc          = mu_inc;
+        net.trainParam.mu_dec          = mu_dec;
+        net.trainParam.mu_max          = mu_max;
+
+        % ---- Training ----------------------------------------------------
+        [net, tr]    = train(net, Xnet, Ynet);
+        actualEpochs = tr.num_epochs;     % epochs actually trained
+        lernzeit_s   = tr.time(end);      % training time in s
+        abbruchGrund = string(tr.stop);   % reason for stopping (e.g. validation stop)
+
+        % ---- Prediction for ALL points (back-transformed to ppm) ---------
+        XallN   = mapminmax('apply', Xall', pp.inS);
+        yhatAll = mapminmax('reverse', net(XallN), pp.outS)';
+
+        % ---- Error metrics per subset ------------------------------------
+        % Subsets: all points, training, validation and test (= block f)
+        testRows_k = blockIdx{f};
+        teile = {'Gesamt', (1:N)'; 'Training', pp.trainRows; ...
+                 'Validierung', pp.valRows; 'Test', testRows_k};
+        nT = size(teile, 1);
+        Datensatz = strings(nT,1); nPkt = zeros(nT,1);
+        RMSE_ppm  = zeros(nT,1);   MAE_ppm  = zeros(nT,1);  MSE_ppm2 = zeros(nT,1);
+        NRMSE_pct = zeros(nT,1);   MAPE_pct = zeros(nT,1);  R2       = zeros(nT,1);
+        for t = 1:nT
+            idx = teile{t,2};
+            [RMSE_ppm(t), MAE_ppm(t), MSE_ppm2(t), NRMSE_pct(t), MAPE_pct(t), R2(t)] = ...
+                guetemasse(yall(idx), yhatAll(idx));
+            Datensatz(t) = teile{t,1};
+            nPkt(t)      = numel(idx);
+        end
+        Lernzeit_s = repmat(lernzeit_s, nT, 1);
+        metricsTable = table(Datensatz, nPkt, RMSE_ppm, MAE_ppm, MSE_ppm2, ...
+                             NRMSE_pct, MAPE_pct, R2, Lernzeit_s);
+
+        % Console output per run (TF = test fold, SD = data seed,
+        % SI = init seed, EP = epochs)
+        fprintf('Lauf %3d/%3d (TF=%d SD=%d SI=%d): EP %4d | %6.1f s | MAE Train %8.3f | Val %8.3f | Test %8.3f ppm\n', ...
+                k, nComboTotal, f, rngSeedDaten, rngSeedInit, actualEpochs, lernzeit_s, ...
+                MAE_ppm(2), MAE_ppm(3), MAE_ppm(4));
+
+        % ---- File names of this run --------------------------------------
+        basisName = sprintf('%s_TF%d_SD%d_SI%d_%s_HLS-%s_EP%d', ...
+                            sweepTimestamp, f, rngSeedDaten, rngSeedInit, ...
+                            TrainAlgo, hlsStr, actualEpochs);
+        netFile      = fullfile(foldOrdner{f}, [basisName '.mat']);
+        ergebnisFile = fullfile(foldOrdner{f}, [basisName '_Ergebnisse.xlsx']);
+
+        % ---- Save the network and everything needed to reproduce/use it --
+        S = struct();
+        S.net              = net;
+        S.tr               = tr;              % training record
+        S.inS              = pp.inS;          % needed to normalise new inputs
+        S.outS             = pp.outS;         % needed to convert outputs back to ppm
+        S.trainRows        = pp.trainRows;
+        S.valRows          = pp.valRows;
+        S.testRows         = testRows_k;
+        S.rngSeedDaten     = rngSeedDaten;
+        S.rngSeedInit      = rngSeedInit;
+        S.rngSeedBloecke   = rngSeedBloecke;
+        S.testFold         = f;
+        S.kFolds           = kFolds;
+        S.hiddenLayerSizes = hiddenLayerSizes;
+        S.TrainAlgo        = TrainAlgo;
+        S.lernzeit_s       = lernzeit_s;
+        S.anzParameter     = anzParameter;    % number of free parameters
+        netzSpeichern(netFile, S);
+
+        % ---- Sheet "Ergebnisse" (results): all points + their subset -----
+        Set = strings(N,1);
+        Set(pp.trainRows) = "Training";
+        Set(pp.valRows)   = "Validierung";
+        Set(testRows_k)   = "Test";
+
+        resultTable = array2table([IDall, Xall, yall, yhatAll], ...
+            'VariableNames', [{idName}, inputNames, {outputName}, {predictedName}]);
+        resultTable.Datensatz = cellstr(Set);
+        writetable(resultTable, ergebnisFile, 'Sheet', 'Ergebnisse');
+
+        % ---- Sheet "Modellguete" (model quality): metrics + info block ---
+        % The info block lists the settings of this run and the definitions
+        % of the error metrics.
+        writetable(metricsTable, ergebnisFile, 'Sheet', 'Modellguete');
+        infoTable = table( ...
+            {'Datenbasis'; 'TrainAlgo'; 'HLS'; 'AnzahlHiddenLayer'; ...
+             'AnzahlFreieParameter'; 'DatenpunkteJeParameter'; ...
+             'kFolds'; 'Fold (ausgehalten)'; 'rngSeedBloecke'; 'rngSeedDaten'; 'rngSeedInit'; ...
+             'valShareOfPool'; 'EpochenMax'; 'ValidationLimit'; 'EpochenTatsaechlich'; ...
+             'Lernzeit_s'; 'Abbruchgrund'; 'InputNorm'; 'OutputNorm'; ...
+             'TransferHL'; 'TransferOL'; 'InputFeatures'; ...
+             'Fehler RMSE_ppm'; 'Fehler MAE_ppm'; 'Fehler MSE_ppm2'; ...
+             'Fehler NRMSE_pct'; 'Fehler MAPE_pct'; 'Fehler R2'}, ...
+            {char(datenSheet); TrainAlgo; char(hlsStr); num2str(numel(hiddenLayerSizes)); ...
+             num2str(anzParameter); sprintf('%.2f', punkteJeParam); ...
+             num2str(kFolds); num2str(f); num2str(rngSeedBloecke); ...
+             num2str(rngSeedDaten); num2str(rngSeedInit); num2str(valShareOfPool); ...
+             num2str(epochenMax); num2str(validationLimit); num2str(actualEpochs); ...
+             sprintf('%.2f', lernzeit_s); char(tr.stop); mat2str(inputRange); mat2str(outputRange); ...
+             transferFcn_HL; transferFcn_OL; strjoin(inputNames, ', '); ...
+             'sqrt(mean((y_mess - y_dach)^2)) [ppm] - quadratisch, ausreisserbetont'; ...
+             'mean(|y_mess - y_dach|) [ppm] - mittlerer Absolutfehler, robust'; ...
+             'mean((y_mess - y_dach)^2) [ppm^2] - mittlerer quadratischer Fehler'; ...
+             '100*RMSE/y_mittel [%] - RMSE, mittelwertnormiert (y_mittel je Teilmenge)'; ...
+             '100*mean(|(y_mess - y_dach)/y_mess|) [%] - mittlerer relativer Fehler'; ...
+             '1 - SSres/SStot [-] - Bestimmtheitsmass'}, ...
+            'VariableNames', {'Info', 'Wert'});
+        writetable(infoTable, ergebnisFile, 'Sheet', 'Modellguete', ...
+                   'Range', sprintf('A%d', height(metricsTable) + 3));
+
+        % ---- Collect the metrics of this run for the overall evaluation --
+        lauf = metricsTable;
+        nZ = height(lauf);
+        lauf.Fold                = repmat(f, nZ, 1);
+        lauf.rngSeedDaten        = repmat(rngSeedDaten, nZ, 1);
+        lauf.rngSeedInit         = repmat(rngSeedInit,  nZ, 1);
+        lauf.EpochenTatsaechlich = repmat(actualEpochs, nZ, 1);
+        lauf.Abbruchgrund        = repmat(abbruchGrund, nZ, 1);
+        lauf = lauf(:, {'Fold','rngSeedDaten','rngSeedInit','Datensatz','nPkt', ...
+                        'RMSE_ppm','MAE_ppm','MSE_ppm2','NRMSE_pct','MAPE_pct','R2', ...
+                        'EpochenTatsaechlich','Lernzeit_s','Abbruchgrund'});
+        sweepRows{k} = lauf;
+    end
+
+    sweepDauer = toc(tSweep);    % duration of the whole sweep for this candidate
+    fprintf('\nKandidat %d/%d fertig in %.1f s (%d Netze, %s).\n', ...
+            kandidatIdx, nKandidaten, sweepDauer, nComboTotal, modusText);
+
+    % One table with 4 rows (subsets) per run, sorted by fold and seeds
+    sweepAll = vertcat(sweepRows{:});
+    sweepAll = sortrows(sweepAll, {'Fold', 'rngSeedDaten', 'rngSeedInit'});
+
+    kategorien  = {'Gesamt'; 'Training'; 'Validierung'; 'Test'};   % subsets (all/training/validation/test)
+    nKat        = numel(kategorien);
+    metrikNamen = {'RMSE_ppm','MAE_ppm','MSE_ppm2','NRMSE_pct','MAPE_pct','R2'};
+    nMet        = numel(metrikNamen);
+
+    % =====================================================================
+    %  PER FOLD: mean and median over all seed combinations,
+    %  seed-comparison file. Arrays are indexed (fold, subset, metric).
+    % =====================================================================
+    mean_fold   = nan(kFolds, nKat, nMet);   % mean over all seed combinations
+    median_fold = nan(kFolds, nKat, nMet);   % median over all seed combinations
+
+    for f = 1:kFolds
+        sub = sweepAll(sweepAll.Fold == f, :);   % all seed combinations of fold f
+        for kkat = 1:nKat
+            maskK = sub.Datensatz == kategorien{kkat};
+            for m = 1:nMet
+                werteKat = sub.(metrikNamen{m})(maskK);
+                mean_fold(f,kkat,m)   = mean(werteKat);
+                median_fold(f,kkat,m) = median(werteKat);
+            end
+        end
+        sub = removevars(sub, 'Fold');
+
+        % Summary tables of this fold (rows = subsets, columns = metrics)
+        tabMean_f   = [table(string(kategorien), 'VariableNames', {'Datensatz'}), ...
+                       array2table(squeeze(mean_fold(f,:,:)), 'VariableNames', metrikNamen)];
+        tabMedian_f = [table(string(kategorien), 'VariableNames', {'Datensatz'}), ...
+                       array2table(squeeze(median_fold(f,:,:)), 'VariableNames', metrikNamen)];
+
+        % Configuration block of this fold (label / value)
+        konfig_f = {
+            'Fold (ausgehalten)',   f;
+            'Datenbasis',           char(datenSheet);
+            'Datenpunkte gesamt',   N;
+            'TrainAlgo',            TrainAlgo;
+            'HLS',                  char(hlsStr);
+            'AnzahlFreieParameter', anzParameter;
+            'DatenpunkteJeParameter', punkteJeParam;
+            'kFolds',               kFolds;
+            'Pool / Testblock',     sprintf('%d / %d Punkte', N - numel(blockIdx{f}), numel(blockIdx{f}));
+            'valShareOfPool',       valShareOfPool;
+            'rngSeedBloecke',       rngSeedBloecke;
+            'rngSeedDaten-Bereich', mat2str(rngSeedDatenVec);
+            'rngSeedInit-Bereich',  mat2str(rngSeedInitVec);
+            'AnzahlKombinationen',  nD*nI
+        };
+
+        % ---- Write the seed-comparison file of this fold -----------------
+        % Blocks one below the other, each with a heading; 'row' is the
+        % current Excel row. Order: mean, configuration, single seed
+        % combinations, median.
+        seedFile = fullfile(foldOrdner{f}, sprintf('%s_TF%d_%s_%s_HLS-%s_Seedvergleich.xlsx', ...
+                            sweepTimestamp, f, sheetTag, TrainAlgo, hlsStr));
+        blatt = 'Seed_Vergleich';
+
+        row = 1;
+        writecell({sprintf('Fold %d - Mittelwert ueber alle %d Seed-Kombinationen:', f, nD*nI)}, ...
+                  seedFile, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + 1;
+        writetable(tabMean_f, seedFile, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + nKat + 1 + 1;     % table rows + header row + one empty row
+
+        writecell({'Konfiguration dieses Folds:'}, seedFile, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + 1;
+        writecell(konfig_f, seedFile, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + size(konfig_f,1) + 1;
+
+        writecell({'Einzelne Seed-Kombinationen:'}, seedFile, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + 1;
+        writetable(sub, seedFile, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + height(sub) + 1 + 1;
+
+        writecell({'Median (alle Kombinationen):'}, seedFile, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + 1;
+        writetable(tabMedian_f, seedFile, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+
+        fprintf('Fold %d: Seedvergleich gespeichert: %s\n', f, seedFile);
+    end
+
+    % =====================================================================
+    %  AGGREGATION OVER THE FOLDS + POOLED over all runs
+    %  Fold-based: mean per fold, then statistics over the folds
+    %  (std = scatter between the folds). The MEAN over the folds is the
+    %  evaluation criterion.
+    %  Pooled: statistics over all single runs (std = run-to-run scatter,
+    %  i.e. robustness against the random seeds).
+    % =====================================================================
+    foldMean   = squeeze(mean(mean_fold, 1));      % nKat x nMet
+    foldMedian = squeeze(median(mean_fold, 1));
+    foldStd    = squeeze(std(mean_fold, 0, 1));
+    foldMin    = squeeze(min(mean_fold, [], 1));
+    foldMax    = squeeze(max(mean_fold, [], 1));
+
+    poolMean   = zeros(nKat, nMet);   poolStd = zeros(nKat, nMet);
+    poolMedian = zeros(nKat, nMet);   poolMin = zeros(nKat, nMet);
+    poolMax    = zeros(nKat, nMet);
+    for kkat = 1:nKat
+        maskK = sweepAll.Datensatz == kategorien{kkat};
+        for m = 1:nMet
+            v = sweepAll.(metrikNamen{m})(maskK);    % all single runs
+            poolMean(kkat,m)   = mean(v);
+            poolStd(kkat,m)    = std(v);
+            poolMedian(kkat,m) = median(v);
+            poolMin(kkat,m)    = min(v);
+            poolMax(kkat,m)    = max(v);
+        end
+    end
+
+    % ==== Fold overview table ============================================
+    % One row per (fold, subset): number of points and fold means.
+    foldRows     = kFolds * nKat;
+    foldCol      = zeros(foldRows, 1);
+    datensatzCol = strings(foldRows, 1);
+    nPktCol      = zeros(foldRows, 1);
+    metWerte     = zeros(foldRows, nMet);
+    r = 0;
+    for f = 1:kFolds
+        nPkt_f = [N, prep(f,1).nTr, prep(f,1).nVa, numel(blockIdx{f})];   % points per subset
+        for kkat = 1:nKat
+            r = r + 1;
+            foldCol(r)      = f;
+            datensatzCol(r) = string(kategorien{kkat});
+            nPktCol(r)      = nPkt_f(kkat);
+            metWerte(r,:)   = squeeze(mean_fold(f,kkat,:))';
+        end
+    end
+    foldUebersicht = [table(foldCol, datensatzCol, nPktCol, 'VariableNames', {'Fold','Datensatz','nPkt'}), ...
+                      array2table(metWerte, 'VariableNames', metrikNamen)];
+
+    % ==== Quick comparison (test data only, one row per metric) ==========
+    iTest = find(strcmp(kategorien, 'Test'), 1);
+    schnellTab = table(string(metrikNamen)', foldMean(iTest,:)', foldMedian(iTest,:)', ...
+                       foldStd(iTest,:)', foldMin(iTest,:)', foldMax(iTest,:)', ...
+                       poolStd(iTest,:)', ...
+        'VariableNames', {'Metrik','Mittelwert_Kriterium','Median','Std','Min','Max', ...
+                          'Std_alleLaeufe'});
+
+    % ==== Configuration block =============================================
+    konfig = {
+        'Datenbasis',           char(datenSheet);
+        'Datenpunkte gesamt',   N;
+        'TrainAlgo',            TrainAlgo;
+        'HLS',                  char(hlsStr);
+        'AnzahlFreieParameter', anzParameter;
+        'DatenpunkteJeParameter', punkteJeParam;
+        'fixierteSchichten',    mat2str(fixierteSchichten);
+        'Kandidat (neue Schicht)', letzteSchichtKandidaten(kandidatIdx);
+        'Kandidat lfd./gesamt', sprintf('%d von %d', kandidatIdx, nKandidaten);
+        'AnzahlHiddenLayer',    numel(hiddenLayerSizes);
+        'kFolds',               kFolds;
+        'valShareOfPool',       valShareOfPool;
+        'rngSeedBloecke',       rngSeedBloecke;
+        'rngSeedDaten-Bereich', mat2str(rngSeedDatenVec);
+        'rngSeedInit-Bereich',  mat2str(rngSeedInitVec);
+        'AnzahlKombinationen gesamt', nComboTotal;
+        'EpochenMax',           epochenMax;
+        'ValidationLimit',      validationLimit;
+        'PerformGoal',          performGoal;
+        'mu / mu_inc / mu_dec / mu_max', sprintf('%g / %g / %g / %g', mu, mu_inc, mu_dec, mu_max);
+        'InputNorm / OutputNorm', sprintf('%s / %s', mat2str(inputRange), mat2str(outputRange));
+        'TransferHL / TransferOL', sprintf('%s / %s', transferFcn_HL, transferFcn_OL);
+        'Aggregationsmethode',  'Mittelwert je Fold (alle Seed-Kombinationen), dann Mittelwert ueber die Folds';
+        'Rechenmodus',          modusText;
+        'Sweep-Dauer gesamt [s]', sprintf('%.1f', sweepDauer)
+    };
+
+    % =====================================================================
+    %  OVERALL EVALUATION FILE
+    % =====================================================================
+    % Statistics blocks: {heading, matrix (subsets x metrics)}
+    statBloecke = {
+        'Architektur-Kennzahl ueber alle Folds - MITTELWERT (BEWERTUNGSKRITERIUM):', foldMean;
+        'Architektur-Kennzahl ueber alle Folds - Median:',                           foldMedian;
+        'Architektur-Kennzahl ueber alle Folds - Standardabweichung (Fold-Streuung):', foldStd;
+        'Architektur-Kennzahl ueber alle Folds - Minimum:',                          foldMin;
+        'Architektur-Kennzahl ueber alle Folds - Maximum:',                          foldMax;
+        'GEPOOLT ueber ALLE Einzellaeufe - MITTELWERT:',                             poolMean;
+        'GEPOOLT ueber ALLE Einzellaeufe - STANDARDABWEICHUNG (Lauf-zu-Lauf-Streuung = Robustheit):', poolStd;
+        'GEPOOLT ueber ALLE Einzellaeufe - Median:',                                 poolMedian;
+        'GEPOOLT ueber ALLE Einzellaeufe - Minimum:',                                poolMin;
+        'GEPOOLT ueber ALLE Einzellaeufe - Maximum:',                                poolMax
+    };
+    gesamtFile = fullfile(studieOrdner, sprintf('%s_%s_%s_HLS-%s_Gesamtauswertung.xlsx', ...
+                          sweepTimestamp, sheetTag, TrainAlgo, hlsStr));
+    schreibeGesamtauswertung(gesamtFile, ...
+        sprintf(['SCHNELLVERGLEICH - Testdaten, aggregiert ueber %d Folds ' ...
+                 '(Mittelwert = Bewertungskriterium)'], kFolds), ...
+        schnellTab, konfig, ...
+        sprintf('Fold-Uebersicht (Mittelwert je Fold, aus %d Seed-Kombinationen):', nD*nI), ...
+        foldUebersicht, statBloecke, kategorien, metrikNamen);
+    fprintf('Gesamtauswertung gespeichert: %s\n', gesamtFile);
+
+    disp(schnellTab);
+end
+
+fprintf('\nWarteschlange komplett abgearbeitet (%d Kandidaten).\n', nKandidaten);
+
+
+% =========================================================================
+%  LOCAL FUNCTIONS
+% =========================================================================
+
+function p = anzahlFreieParameter(nIn, hls)
+% Number of free parameters (weights + biases) of a fitnet with ONE output.
+%   Hidden layer i:  n_{i-1} * h_i weights  +  h_i biases
+%   Output layer (1 neuron): h_last weights + 1 bias
+% Example [10 40] with 8 inputs: (8*10+10) + (10*40+40) + (40+1) = 571.
+    p = 0;
+    vorher = nIn;              % size of the previous layer
+    for h = hls(:)'
+        p = p + vorher * h + h;
+        vorher = h;
+    end
+    p = p + vorher * 1 + 1;
+end
+
+function schreibeGesamtauswertung(datei, titelSchnell, schnellTab, konfig, ...
+                                  titelFold, foldTab, statBloecke, kategorien, metrikNamen)
+% Writes the overall-evaluation file with the block structure:
+%   QUICK COMPARISON -> configuration -> fold overview -> statistics blocks
+    blatt = 'Gesamtauswertung';
+    nKat  = numel(kategorien);
+
+    row = 1;                   % current Excel row
+    writecell({titelSchnell}, datei, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+    row = row + 1;
+    writetable(schnellTab, datei, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+    row = row + height(schnellTab) + 1 + 1;
+
+    writecell({'Konfiguration dieser Untersuchung:'}, datei, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+    row = row + 1;
+    writecell(konfig, datei, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+    row = row + size(konfig,1) + 1;
+
+    writecell({titelFold}, datei, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+    row = row + 1;
+    writetable(foldTab, datei, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+    row = row + height(foldTab) + 1 + 1;
+
+    for b = 1:size(statBloecke, 1)
+        writecell({statBloecke{b,1}}, datei, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + 1;
+        tabB = [table(string(kategorien), 'VariableNames', {'Datensatz'}), ...
+                array2table(statBloecke{b,2}, 'VariableNames', metrikNamen)];
+        writetable(tabB, datei, 'Sheet', blatt, 'Range', sprintf('A%d', row));
+        row = row + nKat + 1 + 1;
+    end
+end
+
+function netzSpeichern(pfad, S)
+% Saves the fields of structure S as separate variables in a .mat file.
+% Background: save() refers to variables by their NAME. Inside a parfor
+% loop this violates the transparency rule and causes an error. Calling
+% save() from a separate function avoids this cleanly.
+    save(pfad, '-struct', 'S', '-v7.3');
+end
+
+function [RMSE, MAE, MSE, NRMSE_pct, MAPE_pct, R2] = guetemasse(obs, pred)
+% Error metrics of the prediction pred against the measurement obs
+% (both in ppm):
+%   RMSE       root mean squared error [ppm]
+%   MAE        mean absolute error [ppm]
+%   MSE        mean squared error [ppm^2]
+%   NRMSE_pct  RMSE normalised by the mean of obs [%]
+%   MAPE_pct   mean absolute percentage error [%]
+%   R2         coefficient of determination [-]
+    obs  = obs(:);
+    pred = pred(:);
+    err  = obs - pred;
+
+    MSE  = mean(err.^2);
+    RMSE = sqrt(MSE);
+    MAE  = mean(abs(err));
+
+    mObs      = mean(obs);
+    NRMSE_pct = 100 * RMSE / mObs;
+
+    % MAPE is undefined for obs == 0 (division by zero); such points are
+    % excluded, otherwise a single one would make the mean infinite.
+    gueltig  = obs ~= 0;
+    MAPE_pct = 100 * mean(abs(err(gueltig) ./ obs(gueltig)));
+
+    R2 = 1 - sum(err.^2) / sum((obs - mObs).^2);
+end
