@@ -1,6 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it using the metadata from this file."
 type: software
+doi: 10.5281/zenodo.25522844
 title: "ANN parameter study for NOx prediction (MATLAB)"
 abstract: >-
   MATLAB script for a systematic, layer-by-layer parameter study of the
@@ -27,4 +28,4 @@ keywords:
   - parameter study
   - cross-validation
   - biogas
-  - combine heat and power
+  - combined heat and power

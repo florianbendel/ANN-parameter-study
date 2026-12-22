@@ -1,5 +1,7 @@
 # ANN parameter study for NOx prediction (MATLAB)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25522844.svg)](https://doi.org/10.5281/zenodo.25522844)
+
 MATLAB script for a systematic parameter study of the hidden-layer topology of a
 feed-forward artificial neural network (ANN, MATLAB `fitnet`) that predicts the
 NOx concentration (in ppm) of a combustion engine from 8 operating-point inputs.
@@ -155,8 +157,12 @@ messages, Excel sheet names and column headers are in German. A glossary
 
 If you use this code, please cite:
 
-Bendel, Florian (ORCID: [0009-0005-6439-439X](https://orcid.org/0009-0005-6439-439X)) ([2026]). *ANN parameter study for NOx prediction (MATLAB R2023a)*.
-DOI: [comming soon]
+Bendel, Florian (ORCID: [0009-0005-6439-439X](https://orcid.org/0009-0005-6439-439X)) (2026). *ANN parameter study for NOx prediction (MATLAB R2023a)*.
+Version v1.0.0. Zenodo. DOI: [10.5281/zenodo.25522845](https://doi.org/10.5281/zenodo.25522845)
+
+To cite all versions (always resolves to the latest version), use the concept DOI
+[10.5281/zenodo.25522844](https://doi.org/10.5281/zenodo.25522844).
+For reproducibility, please cite the DOI of the specific version you used.
 
 and the associated data publication (DOI above).
 
@@ -164,7 +170,10 @@ and the associated data publication (DOI above).
 
 ## License
 
-[LICENSE, e.g. GPL-3.0-or-later] – see `LICENSE`.
+This program is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version
+(SPDX: `GPL-3.0-or-later`). See `LICENSE` for the full license text.
 
 ---
 
