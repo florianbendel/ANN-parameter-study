@@ -101,7 +101,7 @@ All user settings are collected in the section `PARAMETERS` at the top of the sc
 - MATLAB with **Deep Learning Toolbox** (`fitnet`, `train`, `mapminmax`)
 - **Parallel Computing Toolbox** (only if `nutzeParallel = true`)
 
-Tested with MATLAB [VERSION].
+Tested with MATLAB R2023a.
 
 ---
 
@@ -155,8 +155,8 @@ messages, Excel sheet names and column headers are in German. A glossary
 
 If you use this code, please cite:
 
-Bendel, Florian (ORCID: [0009-0005-6439-439X](https://orcid.org/0009-0005-6439-439X)) ([YEAR]). *ANN parameter study for NOx prediction (MATLAB)*.
-[Version]. DOI: [DOI OF THE CODE, e.g. Zenodo]
+Bendel, Florian (ORCID: [0009-0005-6439-439X](https://orcid.org/0009-0005-6439-439X)) ([2026]). *ANN parameter study for NOx prediction (MATLAB R2023a)*.
+DOI: [comming soon]
 
 and the associated data publication (DOI above).
 
