@@ -23,18 +23,6 @@ are part of that data publication and are **not** included in this repository.
 
 ---
 
-## Why is the code stored as a CSV file?
-
-The source code is provided as a plain-text file with the extension `.csv` instead
-of the MATLAB extension `.m`. This was chosen deliberately so that the code can be
-opened and read without a MATLAB installation, e.g. with any text editor or
-spreadsheet program, in the same way as the CSV databases of the data publication.
-
-The file content is unchanged MATLAB code. **To run it in MATLAB, rename the file to
-`Script_ANN_parameterstudy.m`.**
-
----
-
 ## What the script does
 
 The hidden-layer architecture is determined **layer by layer**:
@@ -95,6 +83,18 @@ This gives k × n_data_seeds × n_init_seeds trained networks per candidate
 | mu / mu_inc / mu_dec / mu_max | 1e-3 / 2 / 0.1 / 1e12 |
 
 All user settings are collected in the section `PARAMETERS` at the top of the script.
+
+---
+
+## Why is the code stored as a CSV file?
+
+The source code is provided as a plain-text file with the extension `.csv` instead
+of the MATLAB extension `.m`. This was chosen deliberately so that the code can be
+opened and read without a MATLAB installation, e.g. with any text editor or
+spreadsheet program, in the same way as the CSV databases of the data publication.
+
+The file content is unchanged MATLAB code. **To run it in MATLAB, rename the file to
+`Script_ANN_parameterstudy.m`.**
 
 ---
 
@@ -165,6 +165,14 @@ To cite all versions (always resolves to the latest version), use the concept DO
 For reproducibility, please cite the DOI of the specific version you used.
 
 and the associated data publication (DOI above).
+
+---
+
+## Funding
+
+This code was developed in part within the research project RedNOx, which was funded by the German Federal
+Ministry for Economic Affairs and Climate Action (BMWK) under the programme
+"Zentrales Innovationsprogramm Mittelstand (ZIM)", grant no. KK5345102MP3.
 
 ---
 

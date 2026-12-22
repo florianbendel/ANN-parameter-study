@@ -6,8 +6,8 @@ title: "ANN parameter study for NOx prediction (MATLAB)"
 abstract: >-
   MATLAB script for a systematic, layer-by-layer parameter study of the
   hidden-layer topology of a feed-forward artificial neural network
-  (MATLAB fitnet) that predicts the NOx concentration (ppm) of a
-  combustion engine from 8 operating-point inputs. Each candidate
+  (MATLAB fitnet) that predicts the NOx concentration (ppm) of an
+  internal combustion engine from 8 operating-point inputs. Each candidate
   architecture is evaluated with k-fold cross-validation and several
   random seeds for the train/validation split and the weight
   initialisation.
@@ -23,7 +23,7 @@ version: 1.0.0
 keywords:
   - artificial neural network
   - NOx
-  - combustion engine
+  - internal combustion engine
   - MATLAB
   - parameter study
   - cross-validation
