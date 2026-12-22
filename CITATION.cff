@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+title: "ANN parameter study for NOx prediction (MATLAB)"
+abstract: >-
+  MATLAB script for a systematic, layer-by-layer parameter study of the
+  hidden-layer topology of a feed-forward artificial neural network
+  (MATLAB fitnet) that predicts the NOx concentration (ppm) of a
+  combustion engine from 8 operating-point inputs. Each candidate
+  architecture is evaluated with k-fold cross-validation and several
+  random seeds for the train/validation split and the weight
+  initialisation.
+authors:
+  - given-names: Florian
+    family-names: Bendel
+    email: florian.bendel@hs-rm.de
+    affiliation: "Hochschule RheinMain, Fachgebiet Energiewandlung und thermische Antriebsmaschinen"
+    orcid: "https://orcid.org/0009-0005-6439-439X"
+repository-code: "https://github.com/florianbendel/ANN-parameter-study"
+license: GPL-3.0-or-later
+version: 1.0.0
+keywords:
+  - artificial neural network
+  - NOx
+  - combustion engine
+  - MATLAB
+  - parameter study
+  - cross-validation
+  - biogas
+  - combine heat and power
